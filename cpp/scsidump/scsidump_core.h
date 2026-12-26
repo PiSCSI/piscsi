@@ -58,7 +58,7 @@ class ScsiDump
     void WaitForPhase(phase_t) const;
     void Selection() const;
     void Command(scsi_defs::scsi_command, vector<uint8_t>&) const;
-    void DataIn(int);
+    void DataIn(int length, bool exact_length = true);
     void DataOut(int);
     void Status() const;
     void MessageIn() const;

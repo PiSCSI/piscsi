@@ -28,6 +28,9 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iomanip>
+#include <limits>
+#include <algorithm>
 #include <sstream>
 #include <unistd.h>
 
@@ -175,21 +178,74 @@ void ScsiDump::WaitForPhase(phase_t phase) const
 {
     spdlog::debug(string("Waiting for ") + BUS::GetPhaseStrRaw(phase) + " phase");
 
-    // Timeout (3000ms)
+    // Diagnostic phase transition timeout (30000ms)
     const uint32_t now = SysTimer::GetTimerLow();
-    while ((SysTimer::GetTimerLow() - now) < 3'000'000) {
+
+    while ((SysTimer::GetTimerLow() - now) < 30'000'000) {
         bus->Acquire();
-        if (bus->GetREQ() && bus->GetPhase() == phase) {
-            return;
+
+        if (bus->GetREQ()) {
+            const auto actual_phase = bus->GetPhase();
+
+            if (actual_phase == phase) {
+                return;
+            }
+
+            if (actual_phase == phase_t::status &&
+                phase != phase_t::msgin) {
+
+                uint8_t status = 0;
+
+                if (bus->ReceiveHandShake(&status, 1) == 1) {
+                    spdlog::error("Unexpected SCSI status: 0x{:02x}", status);
+                    MessageIn();
+                }
+
+                BusFree();
+
+                throw phase_exception("Unexpected STATUS phase");
+            }
         }
     }
 
-    throw phase_exception("Expected " + string(BUS::GetPhaseStrRaw(phase)) + " phase, actual phase is " +
-    		string(BUS::GetPhaseStrRaw(bus->GetPhase())));
+    // Capture a fresh bus snapshot before the caller releases the bus.
+    const uint32_t raw = bus->Acquire();
+    const auto actual_phase = bus->GetPhase();
+    spdlog::error(
+        "Phase timeout: expected={}, actual={}, REQ={}, ACK={}, BSY={}, SEL={}, "
+        "MSG={}, CD={}, IO={}, ATN={}, RST={}, GPIO=0x{:08x}",
+        BUS::GetPhaseStrRaw(phase), BUS::GetPhaseStrRaw(actual_phase),
+        bus->GetREQ(), bus->GetACK(), bus->GetBSY(), bus->GetSEL(),
+        bus->GetMSG(), bus->GetCD(), bus->GetIO(), bus->GetATN(),
+        bus->GetRST(), raw);
+
+    throw phase_exception(
+        "Expected " + string(BUS::GetPhaseStrRaw(phase)) +
+        " phase, actual phase is " +
+        string(BUS::GetPhaseStrRaw(actual_phase)));
 }
 
 void ScsiDump::Selection() const
 {
+    // Wait for the SCSI bus to become free
+    const auto deadline = chrono::steady_clock::now() + chrono::seconds(3);
+
+    while (true) {
+        bus->Acquire();
+    
+        if (!bus->GetBSY() && !bus->GetSEL()) {
+            break;
+        }
+    
+        if (chrono::steady_clock::now() >= deadline) {
+            throw phase_exception("BUS FREE timeout");
+        }
+    }
+
+    // Diagnostic settling delay before the next selection
+    const timespec settle = {.tv_sec = 0, .tv_nsec = 1000000};
+    nanosleep(&settle, nullptr);
+
     // Set initiator and target ID
     auto data = static_cast<byte>(1 << initiator_id);
     data |= static_cast<byte>(1 << target_id);
@@ -212,20 +268,28 @@ void ScsiDump::Command(scsi_command cmd, vector<uint8_t>& cdb) const
 
     cdb[0] = static_cast<uint8_t>(cmd);
     cdb[1] = static_cast<uint8_t>(static_cast<byte>(cdb[1]) | static_cast<byte>(target_lun << 5));
-    if (static_cast<int>(cdb.size()) !=
-        bus->SendHandShake(cdb.data(), static_cast<int>(cdb.size()), BUS::SEND_NO_DELAY)) {
+    const int sent = bus->SendHandShake(
+        cdb.data(), static_cast<int>(cdb.size()), BUS::SEND_NO_DELAY);
+    if (sent != static_cast<int>(cdb.size())) {
+        spdlog::error("Command handshake incomplete: sent {} of {} CDB bytes",
+                      sent, cdb.size());
         BusFree();
 
         throw phase_exception(command_mapping.find(cmd)->second.second + string(" failed"));
     }
 }
 
-void ScsiDump::DataIn(int length)
+void ScsiDump::DataIn(int length, bool exact_length)
 {
     WaitForPhase(phase_t::datain);
 
-    if (!bus->ReceiveHandShake(buffer.data(), length)) {
-        throw phase_exception("DATA IN failed");
+    const int received = bus->ReceiveHandShake(buffer.data(), length);
+
+    if (received <= 0 || (exact_length && received != length)) {
+        throw phase_exception(
+            "DATA IN incomplete: received " +
+            to_string(received) + " of " +
+            to_string(length) + " bytes");
     }
 }
 
@@ -233,8 +297,14 @@ void ScsiDump::DataOut(int length)
 {
     WaitForPhase(phase_t::dataout);
 
-    if (!bus->SendHandShake(buffer.data(), length, BUS::SEND_NO_DELAY)) {
-        throw phase_exception("DATA OUT failed");
+    const int sent = bus->SendHandShake(
+        buffer.data(), length, BUS::SEND_NO_DELAY);
+
+    if (sent != length) {
+        throw phase_exception(
+            "DATA OUT incomplete: sent " +
+            to_string(sent) + " of " +
+            to_string(length) + " bytes");
     }
 }
 
@@ -242,18 +312,26 @@ void ScsiDump::Status() const
 {
     WaitForPhase(phase_t::status);
 
-    if (array<uint8_t, 256> buf; bus->ReceiveHandShake(buf.data(), 1) != 1) {
+    array<uint8_t, 256> buf{};
+
+    if (bus->ReceiveHandShake(buf.data(), 1) != 1) {
         throw phase_exception("STATUS failed");
     }
+
+    spdlog::debug("SCSI status: 0x{:02x}", buf[0]);
 }
 
 void ScsiDump::MessageIn() const
 {
     WaitForPhase(phase_t::msgin);
 
-    if (array<uint8_t, 256> buf; bus->ReceiveHandShake(buf.data(), 1) != 1) {
+    array<uint8_t, 256> buf{};
+
+    if (bus->ReceiveHandShake(buf.data(), 1) != 1) {
         throw phase_exception("MESSAGE IN failed");
     }
+
+    spdlog::debug("SCSI message: 0x{:02x}", buf[0]);
 }
 
 void ScsiDump::BusFree() const
@@ -279,8 +357,8 @@ void ScsiDump::RequestSense()
     cdb[4] = 0xff;
     Command(scsi_command::eCmdRequestSense, cdb);
 
-    DataIn(256);
-
+    DataIn(255, false);
+    spdlog::debug("Sense: response={:02x}, key={:02x}, ASC={:02x}, ASCQ={:02x}",buffer[0], buffer[2] & 0x0f, buffer[12], buffer[13]);
     Status();
 
     MessageIn();
@@ -291,16 +369,25 @@ void ScsiDump::RequestSense()
 void ScsiDump::Inquiry()
 {
     vector<uint8_t> cdb(6);
-    cdb[4] = 0xff;
-    Command(scsi_command::eCmdInquiry, cdb);
+    cdb[4] = 36;
 
-    DataIn(256);
+    try {
+        Command(scsi_command::eCmdInquiry, cdb);
+        DataIn(36, false);
+        Status();
+        MessageIn();
+        BusFree();
+    }
+    catch (const phase_exception& e) {
+        BusFree();
 
-    Status();
+        spdlog::warn("INQUIRY failed: {}", e.what());
+        spdlog::debug("Requesting sense data");
 
-    MessageIn();
+        RequestSense();
 
-    BusFree();
+        throw;
+    }
 }
 
 pair<uint64_t, uint32_t> ScsiDump::ReadCapacity()
@@ -348,7 +435,7 @@ pair<uint64_t, uint32_t> ScsiDump::ReadCapacity()
                                  (static_cast<uint32_t>(buffer[sector_size_offset + 2]) << 8) |
                                  static_cast<uint32_t>(buffer[sector_size_offset + 3]);
 
-    return { capacity, sector_size };
+    return { capacity + 1, sector_size };
 }
 
 void ScsiDump::Read10(uint32_t bstart, uint32_t blength, uint32_t length)
@@ -360,15 +447,35 @@ void ScsiDump::Read10(uint32_t bstart, uint32_t blength, uint32_t length)
     cdb[5] = (uint8_t)bstart;
     cdb[7] = (uint8_t)(blength >> 8);
     cdb[8] = (uint8_t)blength;
-    Command(scsi_command::eCmdRead10, cdb);
+    const char* stage = "COMMAND";
+    bool command_completed = false;
+    try {
+        Command(scsi_command::eCmdRead10, cdb);
+        command_completed = true;
 
-    DataIn(length);
+        stage = "DATA IN";
+        DataIn(length);
 
-    Status();
+        stage = "STATUS";
+        Status();
 
-    MessageIn();
+        stage = "MESSAGE IN";
+        MessageIn();
 
-    BusFree();
+        stage = "BUS FREE";
+        BusFree();
+    } catch (const phase_exception&) {
+        ostringstream bytes;
+        bytes << hex << setfill('0');
+        for (uint8_t value : cdb) {
+            bytes << setw(2) << static_cast<unsigned int>(value) << ' ';
+        }
+        spdlog::error(
+            "READ(10) failed: LBA={}, blocks={}, bytes={}, stage={}, "
+            "command handshake complete={}, CDB=[{}]",
+            bstart, blength, length, stage, command_completed, bytes.str());
+        throw;
+    }
 }
 
 void ScsiDump::Write10(uint32_t bstart, uint32_t blength, uint32_t length)
@@ -487,6 +594,7 @@ void ScsiDump::ScanBus()
 				DisplayInquiry(inq_info, false);
 			}
 			catch(const phase_exception&) {
+				BusFree();
 				// Continue with next ID if there is no LUN 0
 				if (!target_lun) {
 					break;
@@ -503,6 +611,10 @@ bool ScsiDump::DisplayInquiry(ScsiDump::inquiry_info_t& inq_info, bool check_typ
     const timespec ts = {.tv_sec = 0, .tv_nsec = 1000 * 1000};
     nanosleep(&ts, nullptr);
     bus->SetRST(false);
+
+    // Allow the SCSI target to recover after reset
+    const timespec recovery = {.tv_sec = 0, .tv_nsec = 250 * 1000 * 1000};
+    nanosleep(&recovery, nullptr);
 
     cout << DIVIDER << "\nTarget device is " << target_id << ":" << target_lun << "\n" << flush;
 
@@ -549,110 +661,137 @@ bool ScsiDump::DisplayInquiry(ScsiDump::inquiry_info_t& inq_info, bool check_typ
 
 int ScsiDump::DumpRestore()
 {
-	inquiry_info_t inq_info;
+    inquiry_info_t inq_info;
     if (!GetDeviceInfo(inq_info)) {
-    	return EXIT_FAILURE;
+        return EXIT_FAILURE;
     }
 
-    // Dump by buffer size
-    auto dsiz = static_cast<int>(buffer.size());
-    const int duni = dsiz / inq_info.sector_size;
-    auto dnum = static_cast<int>((inq_info.capacity * inq_info.sector_size) / dsiz);
-
-    // Verify start sector.
-    if (start_sector % duni != 0) {
-        throw parser_exception("Start sector must be a multiple of " + to_string(duni) + " (= bufsize / sectsize)");
+    const uint64_t sector_size = inq_info.sector_size;
+    const uint64_t capacity = inq_info.capacity;
+    if (!sector_size || !capacity || buffer.size() < sector_size ||
+        buffer.size() % sector_size != 0) {
+        throw parser_exception("Invalid sector size, capacity or transfer buffer size");
+    }
+    const uint64_t blocks_per_transfer = buffer.size() / sector_size;
+    if (blocks_per_transfer > 65535 ||
+        buffer.size() > static_cast<uint64_t>(numeric_limits<int>::max()) ||
+        capacity > static_cast<uint64_t>(numeric_limits<uint32_t>::max()) + 1 ||
+        capacity > static_cast<uint64_t>(numeric_limits<streamoff>::max()) / sector_size) {
+        throw parser_exception("Capacity or buffer exceeds READ/WRITE(10) limits");
+    }
+    if (start_sector > capacity) {
+        throw parser_exception("Start sector is beyond the device capacity");
+    }
+    if (start_sector % blocks_per_transfer != 0 && start_sector != capacity) {
+        throw parser_exception("Start sector must be a multiple of " +
+            to_string(blocks_per_transfer) + " (= bufsize / sectsize)");
     }
 
+    const uint64_t total_bytes = capacity * sector_size;
+    const uint64_t start_byte = start_sector * sector_size;
     fstream fs;
-    fs.open(filename, (restore ? ios::in : ios::out) | ios::binary | ios::app);
 
-    if (fs.fail()) {
+    if (restore) {
+        fs.open(filename, ios::in | ios::binary);
+    } else {
+        if (start_sector == 0) {
+            // Create a missing file without truncating an existing one.
+            ofstream create(filename, ios::out | ios::binary | ios::app);
+            if (!create) {
+                throw parser_exception("Can't create image file '" + filename + "'");
+            }
+            create.close();
+            if (!create) {
+                throw parser_exception("Can't close image file '" + filename + "'");
+            }
+        }
+        // Never append unconditionally: the actual file length must match -o.
+        fs.open(filename, ios::in | ios::out | ios::binary);
+    }
+    if (!fs) {
         throw parser_exception("Can't open image file '" + filename + "'");
     }
 
+    fs.seekg(0, ios::end);
+    const auto end_pos = fs.tellg();
+    if (!fs || end_pos == streampos(-1)) {
+        throw parser_exception("Can't determine image file size");
+    }
+    const uint64_t size = static_cast<uint64_t>(static_cast<streamoff>(end_pos));
+
     if (restore) {
-        cout << "Starting restore\n" << flush;
-
-        off_t size;
-        try {
-        	size = file_size(path(filename));
-        }
-        catch (const filesystem_error& e) {
-        	throw parser_exception(string("Can't determine file size: ") + e.what());
-        }
-
+        cout << "Starting restore\n";
         cout << "Restore file size: " << size << " bytes\n";
-        if (size > (off_t)(inq_info.sector_size * inq_info.capacity)) {
-            cout << "WARNING: File size is larger than disk size\n" << flush;
-        } else if (size < (off_t)(inq_info.sector_size * inq_info.capacity)) {
+        if (size < total_bytes) {
             throw parser_exception("File size is smaller than disk size");
         }
-        fs.seekg(start_sector * inq_info.sector_size);
+        if (size > total_bytes) {
+            cout << "WARNING: File size is larger than disk size\n" << flush;
+        }
+        fs.seekg(static_cast<streamoff>(start_byte));
     } else {
-        fs.seekp(start_sector * inq_info.sector_size);
-        cout << "Starting dump\n" << flush;
+        if (size != start_byte) {
+            throw parser_exception("Resume offset does not match image length: expected " +
+                to_string(start_byte) + " bytes, found " + to_string(size) +
+                " bytes. Existing image left unchanged.");
+        }
+        fs.seekp(static_cast<streamoff>(start_byte));
+        cout << "Starting dump at LBA " << start_sector << "\n" << flush;
+    }
+    if (!fs) {
+        throw parser_exception("Can't seek to requested image offset");
     }
 
-    const auto start_time = chrono::high_resolution_clock::now();
-
-    int i;
-    for (i = start_sector / duni; i < dnum; i++) {
+    const auto start_time = chrono::steady_clock::now();
+    for (uint64_t lba = start_sector; lba < capacity;) {
+        const auto blocks = static_cast<uint32_t>(min(blocks_per_transfer, capacity - lba));
+        const auto bytes = static_cast<uint32_t>(blocks * sector_size);
         if (restore) {
-            fs.read((char*)buffer.data(), dsiz);
-            Write10(i * duni, duni, dsiz);
-        } else {
-            Read10(i * duni, duni, dsiz);
-            fs.write((const char*)buffer.data(), dsiz);
-        }
-
-        if (fs.fail()) {
-            throw parser_exception("File I/O failed");
-        }
-
-        cout << ((i + 1) * 100 / dnum) << "%"
-             << " (" << (i + 1) * duni << "/" << inq_info.capacity << ")\n"
-             << flush;
-    }
-
-    // Rounding on capacity
-    dnum = inq_info.capacity % duni;
-    dsiz = dnum * inq_info.sector_size;
-    if (dnum > 0) {
-        if (restore) {
-            fs.read((char*)buffer.data(), dsiz);
-            if (!fs.fail()) {
-                Write10(i * duni, dnum, dsiz);
+            fs.read(reinterpret_cast<char*>(buffer.data()), bytes);
+            if (!fs) {
+                throw parser_exception("File read failed");
             }
+            Write10(static_cast<uint32_t>(lba), blocks, bytes);
         } else {
-            Read10(i * duni, dnum, dsiz);
-            fs.write((const char*)buffer.data(), dsiz);
+            Read10(static_cast<uint32_t>(lba), blocks, bytes);
+            fs.write(reinterpret_cast<const char*>(buffer.data()), bytes);
+            if (!fs) {
+                throw parser_exception("File write failed");
+            }
         }
-
-        if (fs.fail()) {
-            throw parser_exception("File I/O failed");
-        }
-
-        cout << "100% (" << inq_info.capacity << "/" << inq_info.capacity << ")\n" << flush;
+        lba += blocks;
+        cout << lba * 100 / capacity << "% (" << lba << "/" << capacity << ")\n" << flush;
     }
 
-    const auto stop_time = chrono::high_resolution_clock::now();
+    if (!restore) {
+        fs.flush();
+        if (!fs) {
+            throw parser_exception("Image flush failed");
+        }
+        fs.seekp(0, ios::end);
+        if (!fs || fs.tellp() != streampos(static_cast<streamoff>(total_bytes))) {
+            throw parser_exception("Final image size does not match device capacity");
+        }
+    }
+    fs.close();
+    if (!fs) {
+        throw parser_exception("Image close failed");
+    }
 
-    const auto duration = chrono::duration_cast<chrono::seconds>(stop_time - start_time).count();
-
+    const auto elapsed = chrono::duration<double>(chrono::steady_clock::now() - start_time).count();
+    const uint64_t transferred = total_bytes - start_byte;
+    const auto rate = elapsed > 0 ? static_cast<uint64_t>(transferred / elapsed) : 0;
+    const auto duration = static_cast<uint64_t>(elapsed);
     cout << DIVIDER << "\n";
-    cout << "Transfered : " << inq_info.capacity * inq_info.sector_size << " bytes ["
-         << inq_info.capacity * inq_info.sector_size / 1024 / 1024 << "MiB]\n";
-    cout << "Total time: " << duration << " seconds (" << duration / 60 << " minutes\n";
-    cout << "Average transfer rate: " << (inq_info.capacity * inq_info.sector_size / 8) / duration
-         << " bytes per second (" << (inq_info.capacity * inq_info.sector_size / 8) / duration / 1024
-         << " KiB per second)\n";
+    cout << "Transferred: " << transferred << " bytes [" << transferred / 1024 / 1024 << " MiB]\n";
+    cout << "Device size: " << total_bytes << " bytes\n";
+    cout << "Total time: " << duration << " seconds (" << duration / 60 << " minutes)\n";
+    cout << "Average transfer rate: " << rate << " bytes per second (" << rate / 1024 << " KiB per second)\n";
     cout << DIVIDER << "\n";
 
     if (properties_file && !restore) {
         inq_info.GeneratePropertiesFile(filename + ".properties");
     }
-
     return EXIT_SUCCESS;
 }
 
@@ -661,21 +800,41 @@ bool ScsiDump::GetDeviceInfo(inquiry_info_t& inq_info)
     DisplayBoardId();
 
     if (!DisplayInquiry(inq_info, true)) {
-    	return false;
+        return false;
     }
 
-    TestUnitReady();
+    for (int attempt = 0; ; ++attempt) {
+        TestUnitReady();
+        RequestSense();
 
-    RequestSense();
+        const int key = buffer[2] & 0x0f;
+
+        if (key == 0) {
+            break;
+        }
+
+        if (key != 0x06 &&
+            !(key == 0x02 && buffer[12] == 0x04 && buffer[13] == 0x01)) {
+            throw phase_exception("Device not ready");
+        }
+
+        if (attempt >= 59) {
+            throw phase_exception("Device readiness timeout");
+        }
+
+        const timespec retry = {.tv_sec = 2, .tv_nsec = 0};
+        nanosleep(&retry, nullptr);
+    }
 
     const auto [capacity, sector_size] = ReadCapacity();
+
     inq_info.capacity = capacity;
     inq_info.sector_size = sector_size;
 
     cout << "Sectors:     " << capacity << "\n"
          << "Sector size: " << sector_size << " bytes\n"
-         << "Capacity:    " << sector_size * capacity / 1024 / 1024 << " MiB (" << sector_size * capacity
-         << " bytes)\n"
+         << "Capacity:    " << sector_size * capacity / 1024 / 1024
+         << " MiB (" << sector_size * capacity << " bytes)\n"
          << DIVIDER << "\n\n"
          << flush;
 
