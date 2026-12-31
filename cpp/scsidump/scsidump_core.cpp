@@ -178,9 +178,8 @@ void ScsiDump::WaitForPhase(phase_t phase) const
 {
     spdlog::debug(string("Waiting for ") + BUS::GetPhaseStrRaw(phase) + " phase");
 
-    // Diagnostic phase transition timeout (30000ms)
+    // Wait up to 30 seconds for the requested phase.
     const uint32_t now = SysTimer::GetTimerLow();
-
     while ((SysTimer::GetTimerLow() - now) < 30'000'000) {
         bus->Acquire();
 
@@ -242,7 +241,7 @@ void ScsiDump::Selection() const
         }
     }
 
-    // Diagnostic settling delay before the next selection
+    // Allow the bus to settle after BUS FREE before selecting a target.
     const timespec settle = {.tv_sec = 0, .tv_nsec = 1000000};
     nanosleep(&settle, nullptr);
 
@@ -358,7 +357,10 @@ void ScsiDump::RequestSense()
     Command(scsi_command::eCmdRequestSense, cdb);
 
     DataIn(255, false);
-    spdlog::debug("Sense: response={:02x}, key={:02x}, ASC={:02x}, ASCQ={:02x}",buffer[0], buffer[2] & 0x0f, buffer[12], buffer[13]);
+
+    spdlog::debug("Sense: response={:02x}, key={:02x}, ASC={:02x}, ASCQ={:02x}",
+        buffer[0], buffer[2] & 0x0f, buffer[12], buffer[13]);
+
     Status();
 
     MessageIn();
@@ -661,9 +663,9 @@ bool ScsiDump::DisplayInquiry(ScsiDump::inquiry_info_t& inq_info, bool check_typ
 
 int ScsiDump::DumpRestore()
 {
-    inquiry_info_t inq_info;
+	inquiry_info_t inq_info;
     if (!GetDeviceInfo(inq_info)) {
-        return EXIT_FAILURE;
+    	return EXIT_FAILURE;
     }
 
     const uint64_t sector_size = inq_info.sector_size;
@@ -792,6 +794,7 @@ int ScsiDump::DumpRestore()
     if (properties_file && !restore) {
         inq_info.GeneratePropertiesFile(filename + ".properties");
     }
+
     return EXIT_SUCCESS;
 }
 
@@ -800,7 +803,7 @@ bool ScsiDump::GetDeviceInfo(inquiry_info_t& inq_info)
     DisplayBoardId();
 
     if (!DisplayInquiry(inq_info, true)) {
-        return false;
+    	return false;
     }
 
     for (int attempt = 0; ; ++attempt) {
@@ -827,14 +830,13 @@ bool ScsiDump::GetDeviceInfo(inquiry_info_t& inq_info)
     }
 
     const auto [capacity, sector_size] = ReadCapacity();
-
     inq_info.capacity = capacity;
     inq_info.sector_size = sector_size;
 
     cout << "Sectors:     " << capacity << "\n"
          << "Sector size: " << sector_size << " bytes\n"
-         << "Capacity:    " << sector_size * capacity / 1024 / 1024
-         << " MiB (" << sector_size * capacity << " bytes)\n"
+         << "Capacity:    " << sector_size * capacity / 1024 / 1024 << " MiB (" << sector_size * capacity
+         << " bytes)\n"
          << DIVIDER << "\n\n"
          << flush;
 

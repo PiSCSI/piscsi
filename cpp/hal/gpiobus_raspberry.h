@@ -177,7 +177,7 @@ class GPIOBUS_Raspberry : public GPIOBUS
     void SetSignal(int pin, bool ast) override;
     // Set SCSI output signal value
 
-    // Diagnostic only: use the Pi 4 asynchronous falling-edge event latch.
+    // Capture ACK with the Pi 4 asynchronous falling-edge event latch.
     // The SCSI ACK signal is electrically active-low. Do not interfere with
     // any existing edge or level detection configured on this GPIO.
     bool BeginAckEdgeProbe() override

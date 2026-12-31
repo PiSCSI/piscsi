@@ -48,8 +48,9 @@ bool GPIOBUS::Init(mode_e mode)
 int GPIOBUS::CommandHandShake(vector<uint8_t> &buf)
 {
     // Only works in TARGET mode
-    assert(actmode == mode_e::TARGET);
-    GPIO_FUNCTION_TRACE
+	assert(actmode == mode_e::TARGET);
+
+	GPIO_FUNCTION_TRACE
 
     DisableIRQ();
     const uint32_t entry = Acquire();
@@ -80,13 +81,24 @@ int GPIOBUS::CommandHandShake(vector<uint8_t> &buf)
 
     // Keep the normal REQ / ACK / sample / REQ release / ACK release
     // timing unchanged. Never sample an unacknowledged command byte.
+    // Assert REQ signal
     SetREQ(ON);
+
+    // Wait for ACK signal
     if (!WaitACK(ON)) {
         return fail("first byte ACK assertion", 0, 0);
     }
+
+    // Wait until the signal line stabilizes
     SysTimer::SleepNsec(SCSI_DELAY_BUS_SETTLE_DELAY_NS);
+
+    // Get data
     buf[0] = GetDAT();
+
+    // Disable REQ signal
     SetREQ(OFF);
+
+    // Wait for ACK to clear
     if (!WaitACK(OFF)) {
         return fail("first byte ACK release", 0, 0);
     }
@@ -105,7 +117,10 @@ int GPIOBUS::CommandHandShake(vector<uint8_t> &buf)
         if (!WaitACK(ON)) {
             return fail("ICD opcode ACK assertion", 0, 0);
         }
+
         SysTimer::SleepNsec(SCSI_DELAY_BUS_SETTLE_DELAY_NS);
+
+        // Get the actual SCSI command
         buf[0] = GetDAT();
         SetREQ(OFF);
         if (!WaitACK(OFF)) {
@@ -134,6 +149,7 @@ int GPIOBUS::CommandHandShake(vector<uint8_t> &buf)
     }
 
     EnableIRQ();
+
     return command_byte_count;
 }
 
@@ -202,6 +218,7 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
     };
     TailSample tail[2];
 
+    // Disable IRQs
     DisableIRQ();
 
     if (actmode == mode_e::TARGET) {
@@ -215,8 +232,7 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
             target_error = "ACK remained asserted before first REQ";
         }
 
-        // A/B test: restore the upstream DATA OUT pacing (no added
-        // delay before REQ). Other receive phases retain their current timing.
+        // Add an inter-byte delay before REQ only outside DATA OUT.
         constexpr uint32_t receive_inter_byte_delay_us = 5;
         const bool data_out = !entry.msg && !entry.cd && !entry.io;
 
@@ -225,8 +241,8 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
                 SysTimer::SleepUsec(receive_inter_byte_delay_us);
             }
 
-            // Keep the final two handshakes of a 512-byte DATA OUT
-            // transfer free of the diagnostic edge-latch overhead.
+            // Use GPIO samples instead of the edge latch for the final
+            // two handshakes of a 512-byte DATA OUT transfer.
             TailSample* const sample =
                 data_out && count == 512 && i >= count - 2 ? &tail[i - (count - 2)] : nullptr;
             const bool probe_armed = !sample && data_out && count >= 2 &&
@@ -267,7 +283,7 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
                 break;
             }
 
-            // Restore the upstream bus settling delay in DATA OUT only.
+            // Wait until the signal line stabilizes before sampling data.
             if (data_out) {
                 SysTimer::SleepNsec(SCSI_DELAY_BUS_SETTLE_DELAY_NS);
             } else {
@@ -287,8 +303,10 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
                 early_ack_count++;
             }
 
+            // Clear the REQ signal
             SetREQ(OFF);
 
+            // Wait for ACK to clear
             if (!WaitACK(OFF)) {
                 failure = capture();
                 failure_recorded = true;
@@ -297,14 +315,17 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
                 break;
             }
 
+            // Advance the buffer pointer to receive the next byte
             buf++;
         }
     } else {
+        // Get phase
         Acquire();
         phase_t phase = GetPhase();
         initiator_expected_phase = phase;
 
         for (i = 0; i < count; i++) {
+            // Wait for the REQ signal to be asserted
             bool ret = WaitREQ(ON);
 
             if (!ret) {
@@ -321,12 +342,16 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
                 break;
             }
 
+            // Wait until the signal line stabilizes
             SysTimer::SleepNsec(SCSI_DELAY_BUS_SETTLE_DELAY_NS);
 
+            // Get data
             *buf = GetDAT();
 
+            // Assert the ACK signal
             SetACK(ON);
 
+            // Wait for REQ to clear
             ret = WaitREQ(OFF);
             if (!ret) {
                 // Capture the bus before releasing ACK on the error path.
@@ -337,8 +362,10 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
                 break;
             }
 
+            // Clear the ACK signal
             SetACK(OFF);
 
+            // Phase error
             Acquire();
             if (GetPhase() != phase) {
                 failure = capture();
@@ -347,10 +374,12 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
                 break;
             }
 
+            // Advance the buffer pointer to receive the next byte
             buf++;
         }
     }
 
+    // Re-enable IRQ
     EnableIRQ();
 
     if (target_error) {
@@ -476,7 +505,7 @@ int GPIOBUS::SendHandShake(uint8_t *buf, int count, int delay_after_bytes)
             SetDAT(*buf);
             SysTimer::SleepUsec(2);
 
-            // Assert REQ
+            // Assert the REQ signal
             SetREQ(ON);
 
             // Wait for ACK
@@ -611,6 +640,7 @@ bool GPIOBUS::WaitSignal(int pin, bool ast)
                 return true;
             }
 
+            // Abort on a reset
             if (GetRST()) {
                 return false;
             }
