@@ -146,7 +146,6 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
 {
     GPIO_FUNCTION_TRACE
     int i;
-    const uint8_t* const receive_start = buf;
     const char* target_error = nullptr;
     const char* initiator_error = nullptr;
     phase_t initiator_expected_phase = phase_t::busfree;
@@ -354,35 +353,9 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
 
     EnableIRQ();
 
-    // Include successful transfers: a complete byte count alone cannot
-    // establish data integrity. Never alter the data based on this probe.
-    if (actmode == mode_e::TARGET && !entry.msg && !entry.cd && !entry.io && count == 512) {
-        for (int j = 0; j < 2; ++j) {
-            const auto& sample = tail[j];
-            int at_ack = -1;
-            int parity_at_ack = -1;
-            if (sample.ack_seen) {
-                at_ack = 0;
-                const auto& pins = GetConnectionProfile().pins.data;
-                for (int bit = 0; bit < 8; ++bit) {
-                    at_ack |= static_cast<int>((sample.raw_at_ack >> pins[bit]) & 1U) << bit;
-                }
-                parity_at_ack = static_cast<int>((sample.raw_at_ack >> pins[8]) & 1U);
-            }
-            spdlog::info(
-                "RX512 tail byte {}: at ACK={:02x}, parity={}, stored={:02x}, parity={}, "
-                "ACK at sample={}, edge={}, completed={}",
-                510 + j, at_ack, parity_at_ack, sample.stored,
-                sample.parity_at_sample, sample.ack_at_sample,
-                j == 0 ? penultimate_ack_edge : final_ack_edge, i);
-        }
-        spdlog::info("RX512 tail premature ACK releases: {}, first at byte {}",
-            early_ack_count, first_early_ack);
-    }
-
     if (target_error) {
         spdlog::warn(
-            "Target receive handshake failed at byte {} of {}: {}",
+            "Target receive handshake failed after {} of {} completed bytes: {}",
             i, count, target_error);
 
         spdlog::warn(
@@ -413,24 +386,22 @@ int GPIOBUS::ReceiveHandShake(uint8_t *buf, int count)
             log_snapshot("failure before cleanup", failure);
         }
 
-        // Diagnostic only: dump completed handshakes for failed 512-byte
-        // DATA OUT transfers. Never include the unacknowledged byte or
-        // stale buffer contents. IRQs are already enabled at this point.
-        if (!entry.msg && !entry.cd && !entry.io && count == 512) {
-            spdlog::warn("Target receive data: {} of {} completed bytes", i, count);
-            constexpr char hex[] = "0123456789abcdef";
-            for (int offset = 0; offset < i; offset += 16) {
-                char row[16 * 3] = {};
-                int pos = 0;
-                for (int j = offset; j < i && j < offset + 16; ++j) {
-                    if (pos != 0) {
-                        row[pos++] = ' ';
-                    }
-                    const uint8_t value = receive_start[j];
-                    row[pos++] = hex[value >> 4];
-                    row[pos++] = hex[value & 0x0f];
+        // Keep the existing tail sampling in the handshake. Only compare
+        // samples after a failure, without logging the transferred bytes.
+        if (!entry.msg && !entry.cd && !entry.io && count == 512 && spdlog::should_log(spdlog::level::debug)) {
+            const auto& pins = GetConnectionProfile().pins.data;
+            for (int j = 0; j < 2; ++j) {
+                const auto& sample = tail[j];
+                if (!sample.ack_seen) {
+                    continue;
                 }
-                spdlog::warn("RX512 {:04x}: {}", offset, row);
+                int at_ack = 0;
+                for (int bit = 0; bit < 8; ++bit) {
+                    at_ack |= static_cast<int>((sample.raw_at_ack >> pins[bit]) & 1U) << bit;
+                }
+                const int parity_at_ack = static_cast<int>((sample.raw_at_ack >> pins[8]) & 1U);
+                spdlog::debug("DATA OUT byte {}: data match={}, parity match={}, ACK at sample={}",
+                    510 + j, at_ack == sample.stored, parity_at_ack == sample.parity_at_sample, sample.ack_at_sample);
             }
         }
     }
