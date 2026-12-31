@@ -232,11 +232,11 @@ void ScsiDump::Selection() const
 
     while (true) {
         bus->Acquire();
-    
+
         if (!bus->GetBSY() && !bus->GetSEL()) {
             break;
         }
-    
+
         if (chrono::steady_clock::now() >= deadline) {
             throw phase_exception("BUS FREE timeout");
         }

@@ -475,7 +475,7 @@ int GPIOBUS::SendHandShake(uint8_t *buf, int count, int delay_after_bytes)
             // Set the DATA signals and allow them to settle
             SetDAT(*buf);
             SysTimer::SleepUsec(2);
-           
+
             // Assert REQ
             SetREQ(ON);
 
