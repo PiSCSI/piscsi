@@ -145,6 +145,10 @@ class GPIOBUS : public BUS
     virtual bool WaitREQ(bool ast) = 0;
     virtual bool WaitACK(bool ast) = 0;
 
+    // Optional hardware edge latch for selected final DATA OUT handshakes.
+    virtual bool BeginAckEdgeProbe() { return false; }
+    virtual bool EndAckEdgeProbe() { return false; }
+
     // Interrupt control
     virtual void EnableIRQ()  = 0;
     virtual void DisableIRQ() = 0;

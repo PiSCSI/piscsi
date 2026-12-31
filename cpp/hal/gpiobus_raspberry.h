@@ -177,6 +177,35 @@ class GPIOBUS_Raspberry : public GPIOBUS
     void SetSignal(int pin, bool ast) override;
     // Set SCSI output signal value
 
+    // Capture ACK with the Pi 4 asynchronous falling-edge event latch.
+    // The SCSI ACK signal is electrically active-low. Do not interfere with
+    // any existing edge or level detection configured on this GPIO.
+    bool BeginAckEdgeProbe() override
+    {
+        if (rpitype != 4 || gpio == nullptr || PIN_ACK < 0 || PIN_ACK >= 32) {
+            return false;
+        }
+        const uint32_t mask = uint32_t{1} << PIN_ACK;
+        const uint32_t configured = gpio[GPIO_REN_0] | gpio[GPIO_FEN_0] |
+            gpio[GPIO_HEN_0] | gpio[GPIO_LEN_0] | gpio[GPIO_AREN_0] |
+            gpio[GPIO_AFEN_0];
+        if (configured & mask) {
+            return false;
+        }
+        gpio[GPIO_EDS_0] = mask; // W1C: clear only the ACK event.
+        gpio[GPIO_AFEN_0] = gpio[GPIO_AFEN_0] | mask;
+        return (gpio[GPIO_AFEN_0] & mask) != 0;
+    }
+
+    bool EndAckEdgeProbe() override
+    {
+        const uint32_t mask = uint32_t{1} << PIN_ACK;
+        const bool detected = (gpio[GPIO_EDS_0] & mask) != 0;
+        gpio[GPIO_AFEN_0] = gpio[GPIO_AFEN_0] & ~mask;
+        gpio[GPIO_EDS_0] = mask; // Do not clear any other GPIO events.
+        return detected;
+    }
+
     // Interrupt control
     void DisableIRQ() override;
     // IRQ Disabled
